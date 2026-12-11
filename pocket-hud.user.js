@@ -1,7 +1,9 @@
 // ==UserScript==
 // @name         🎛️ Pocket HUD (포켓 HUD)
 // @namespace    crack-standalone-meter
-// @version      0.1.2
+// @version      0.1.3
+// @changelog    업데이트 팝업 정보를 JS 파일 하나로 통합
+// @changelog    기존 정보바 및 소비 기록 유지
 // @description  내 채팅 정보, 한눈에. 방별 턴·크래커 소비량·잔여량, 모델 선택 및 입력창 확대
 // @match        https://crack.wrtn.ai/*
 // @run-at       document-idle
@@ -43,7 +45,7 @@ function schedule(){if(timer)return;timer=setTimeout(()=>{timer=0;try{scan();}ca
 const observer=new MutationObserver(records=>{if(records.some(m=>!m.target.closest?.('#csm-bar')&&!m.target.closest?.('[data-message-group-id] .wrtn-markdown')))schedule();});observer.observe(D.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['src','srcset']});
 setInterval(()=>{if(!D.hidden)schedule();},1500);D.addEventListener('visibilitychange',()=>{if(!D.hidden){schedule();lastBalance=0;queueRefresh();}});W.addEventListener('popstate',schedule);W.addEventListener('storage',e=>{if(e.key===prefix+id)paint();});schedule();
 // Independent update notification; never sends chat or account data.
-const hudVersion='0.1.2';
+const hudVersion='0.1.3';
 const hudRaw='https://raw.githubusercontent.com/qwerty1816/pocket-hud/main/';
 const hudInstall=hudRaw+'pocket-hud.user.js';
 let hudChecking=false,hudLast=0,hudLatest=null,hudPopup=null,hudDismissed='';
@@ -56,6 +58,7 @@ const host=D.createElement('div');host.id='pocket-hud-update';host.style.cssText
 const theme=D.documentElement.getAttribute('data-theme')||D.documentElement.classList.contains('dark')&&'dark'||D.documentElement.classList.contains('light')&&'light';if(theme==='dark'||theme==='light')host.dataset.theme=theme;
 root.querySelector('.current').textContent='v'+hudVersion;root.querySelector('.latest').textContent='v'+v;root.querySelector('.notes').textContent='✦ 업데이트 내용\n'+hudLatest.notes;root.querySelector('a').href=hudInstall;
 const dismiss=skip=>{hudSave({version:v,skip,until:Date.now()+86400000});hudClose();};root.querySelector('.close').onclick=()=>dismiss(false);root.querySelector('.later').onclick=()=>dismiss(false);root.querySelector('.skip').onclick=()=>dismiss(true);root.querySelector('a').onclick=()=>{hudDismissed=v;hudClose();};hudPopup=host;D.body.append(host);}
-async function hudCheck(){if(!room()||D.hidden){hudClose();return;}hudShow();if(hudChecking||Date.now()-hudLast<300000)return;hudChecking=true;hudLast=Date.now();try{const url=hudRaw+'update.json?t='+Date.now();let data;if(typeof GM_xmlhttpRequest==='function'){data=await new Promise((resolve,reject)=>GM_xmlhttpRequest({method:'GET',url,anonymous:true,timeout:10000,onload:r=>{try{if(r.status!==200)throw Error('HTTP');resolve(JSON.parse(r.responseText));}catch(e){reject(e);}},onerror:reject,ontimeout:reject}));}else{const c=new AbortController(),t=setTimeout(()=>c.abort(),10000);try{const r=await fetch(url,{credentials:'omit',cache:'no-store',signal:c.signal,referrerPolicy:'no-referrer'});if(!r.ok)throw Error('HTTP');data=await r.json();}finally{clearTimeout(t);}}if(typeof data.version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.version))return;hudLatest=hudNewer(data.version,hudVersion)?{version:data.version,notes:Array.isArray(data.notes)?data.notes.map(String).join('\n').slice(0,3000):String(data.notes||'').slice(0,3000)}:null;hudShow();}catch{}finally{hudChecking=false;}}
+function hudParse(source){const header=source.match(/^\s*\/\/\s*==UserScript==\s*\r?\n([\s\S]*?)^\/\/\s*==\/UserScript==/m)?.[1];if(!header)throw Error('metadata');const version=header.match(/^\/\/\s*@version\s+([^\r\n]+)$/m)?.[1]?.trim();const notes=[...header.matchAll(/^\/\/\s*@changelog\s+([^\r\n]+)$/gm)].map(m=>m[1].trim());return {version,notes:notes.length?notes:['새 버전이 출시되었습니다.']};}
+async function hudCheck(){if(!room()||D.hidden){hudClose();return;}hudShow();if(hudChecking||Date.now()-hudLast<300000)return;hudChecking=true;hudLast=Date.now();try{const url=hudInstall+'?t='+Date.now();let data;if(typeof GM_xmlhttpRequest==='function'){data=await new Promise((resolve,reject)=>GM_xmlhttpRequest({method:'GET',url,anonymous:true,timeout:10000,onload:r=>{try{if(r.status!==200)throw Error('HTTP');resolve(hudParse(r.responseText));}catch(e){reject(e);}},onerror:reject,ontimeout:reject}));}else{const c=new AbortController(),t=setTimeout(()=>c.abort(),10000);try{const r=await fetch(url,{credentials:'omit',cache:'no-store',signal:c.signal,referrerPolicy:'no-referrer'});if(!r.ok)throw Error('HTTP');data=hudParse(await r.text());}finally{clearTimeout(t);}}if(typeof data.version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.version))return;hudLatest=hudNewer(data.version,hudVersion)?{version:data.version,notes:Array.isArray(data.notes)?data.notes.map(String).join('\n').slice(0,3000):String(data.notes||'').slice(0,3000)}:null;hudShow();}catch{}finally{hudChecking=false;}}
 setInterval(hudCheck,5000);D.addEventListener('visibilitychange',hudCheck);hudCheck();
 })();
