@@ -1,16 +1,14 @@
 // ==UserScript==
 // @name         🎛️ Pocket HUD (포켓 HUD)
 // @namespace    crack-standalone-meter
-// @version      0.1.16
-// @changelog    일부 환경에서 크래커 소비량이 집계되지 않던 현상 개선
-// @changelog    소비량 저장 및 중복 집계 방지 강화
-// @changelog    여러 탭 이용 시 저장 안정성 개선
-// @changelog    장기 이용 시 기록 처리 성능 최적화
-// @changelog    기존 누적 소비량 기록 유지
-// @changelog    이용에 불편을 드려 죄송해요. 더욱 안정적인 포켓 HUD가 되도록 노력할게요! 💜
+// @version      0.1.29
+// @changelog    기존 이벤트와 WebSocket 이중 수신 적용
+// @changelog    복귀 및 재연결 시 소비량 수신 안정성 개선
+// @changelog    기존 누적 기록 유지 및 중복 집계 방지
+// @changelog    저장 실패 후 동일 이벤트 수신 시 즉시 재시도
 // @description  내 채팅 정보, 한눈에. 방별 턴·크래커 소비량·잔여량, 모델 선택 및 입력창 확대
 // @match        https://crack.wrtn.ai/*
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @connect      raw.githubusercontent.com
@@ -22,6 +20,35 @@
 const W = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 if (W.__standaloneMeter010) return;
 W.__standaloneMeter010 = true;
+const earlyCosts=[];
+let consumeSocket=null;
+function parseSocketCost(raw){
+ if(typeof raw!=='string'||!raw.startsWith('42/v3/chats,'))return null;
+ try{const a=JSON.parse(raw.slice('42/v3/chats,'.length));const d=a[1]?.data;
+ if(a[0]!=='characterMessageGenerated'||a[1]?.result!=='success'||d?.role!=='assistant'||d.status!=='end'||typeof d.chatId!=='string'||!d.chatId||typeof d._id!=='string'||!d._id)return null;
+ const c=d.cashUsage;if(!Number.isSafeInteger(c?.total)||c.total<0||!Number.isSafeInteger(c.paid)||!Number.isSafeInteger(c.free)||c.paid<0||c.free<0||c.paid+c.free!==c.total)return null;
+ return {chatId:d.chatId,_id:d._id,role:'assistant',status:'end',turnId:typeof d.turnId==='string'?d.turnId:null,cashUsage:{total:c.total,paid:c.paid,free:c.free}};
+ }catch{return null;}
+}
+const watchedSockets=new WeakSet();
+function watchSocket(ws){if(watchedSockets.has(ws))return;try{const u=new URL(ws.url);if(!["crack-api.wrtn.ai","crack.wrtn.ai"].includes(u.hostname)&&!u.hostname.endsWith(".wrtn.ai"))return;if(!u.pathname.includes("socket.io"))return;}catch{return;}ws.addEventListener('message',e=>{const d=parseSocketCost(e.data);if(!d)return;if(consumeSocket)consumeSocket(d);else if(earlyCosts.length<512)earlyCosts.push(d);});watchedSockets.add(ws);}
+// Observe newly created sockets and existing sockets on their next outgoing frame.
+try{
+ const Native=W.WebSocket;
+ if(typeof Native==='function'){
+  const originalSend=Native.prototype.send;
+  if(typeof originalSend==='function'){
+   try{Native.prototype.send=new Proxy(originalSend,{apply(target,self,args){
+    try{watchSocket(self);}catch{}
+    return Reflect.apply(target,self,args);
+   }});}catch{}
+  }
+  try{W.WebSocket=new Proxy(Native,{construct(target,args,newTarget){
+   const ws=Reflect.construct(target,args,newTarget);try{watchSocket(ws);}catch{}return ws;
+  }});}catch{}
+ }
+}catch{}
+function start(){
 const D = document, prefix = 'crack-standalone-meter:v1:', fmt = n => Number(n).toLocaleString('ko-KR');
 const room = () => location.pathname.match(/^\/(?:stories|characters)\/[^/]+\/episodes\/([^/]+)/)?.[1] || null;
 const read = (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
@@ -59,50 +86,82 @@ function ledger(r,includeEvents=true){
 }
 function legacyBase(r){const key=legacyPrefix+r;const saved=localStorage.getItem(key);if(saved!==null){const n=Number(saved);return Number.isFinite(n)&&n>=0?n:null;}const old=read('chud_cum_v3_'+r);const n=typeof old?.sum==='number'&&old.sum>0?old.sum:0;localStorage.setItem(key,String(n));return n;}
 const flushing=new Set();
-function flushCosts(r){if(flushing.has(r)||!pendingCosts.get(r)?.size)return;flushing.add(r);const write=()=>{const q=pendingCosts.get(r);if(!q?.size)return;try{ledger(r,false);for(const [k,v] of q){if(storedCost(r,k)!==v){localStorage.setItem(eventKey(r,k),JSON.stringify(v));invalidateLedger(r);}}pendingCosts.delete(r);sessionStorage.removeItem(journalPrefix+r);failedRooms.delete(r);}catch{failedRooms.add(r);}};const finish=()=>{flushing.delete(r);if(id===r)paint();};try{if(W.navigator?.locks?.request){W.navigator.locks.request(prefix+r,write).catch(()=>{failedRooms.add(r);}).finally(finish);}else{write();finish();}}catch{failedRooms.add(r);finish();}}
+function flushCosts(r){if(flushing.has(r)||!pendingCosts.get(r)?.size)return;flushing.add(r);const write=()=>{const q=pendingCosts.get(r);if(!q?.size)return;try{ledger(r,false);let conflict=false;for(const [k,v] of q){invalidateLedger(r);const tx=parseCharge(k);const all=ledger(r).events;if(tx){const matches=Object.entries(all).filter(([old])=>parseCharge(old)?.[2]===tx[2]);if(matches.length){if(matches.some(([,n])=>n!==v))diagnostic.chargeAmbiguous++;continue;}if(Object.prototype.hasOwnProperty.call(all,tx[1])){diagnostic.chargeAmbiguous++;continue;}}else if(Object.keys(all).some(old=>parseCharge(old)?.[1]===k)){diagnostic.chargeAmbiguous++;continue;}let previous;try{previous=storedCost(r,k);}catch{}if(previous!==undefined&&previous!==v){diagnostic.chargeAmbiguous++;conflict=true;continue;}if(previous!==v){localStorage.setItem(eventKey(r,k),JSON.stringify(v));invalidateLedger(r);}}pendingCosts.delete(r);sessionStorage.removeItem(journalPrefix+r);if(conflict)failedRooms.add(r);else failedRooms.delete(r);}catch{failedRooms.add(r);}};const finish=()=>{flushing.delete(r);if(id===r)paint();};try{if(W.navigator?.locks?.request){W.navigator.locks.request(prefix+r,write).catch(()=>{failedRooms.add(r);}).finally(finish);}else{write();finish();}}catch{failedRooms.add(r);finish();}}
 function paint(){if(!bar||!id)return;let l,legacy=null;try{l=ledger(id);legacy=legacyBase(id)||null;}catch{failedRooms.add(id);l={events:{}};}const vals=Object.values(l.events);const total=vals.reduce((a,b)=>a+b,0); const cost=l.damaged&&legacy===null&&vals.length?'약 '+fmt(total):legacy!==null?`약 ${fmt(legacy+total)}`:vals.length?fmt(total):'—'; const values=[turns===null?'—턴':fmt(turns)+'턴',cost+(cost==='—'?'':'개'),balance===null?'잔여 —':'잔여 '+fmt(balance)+'개'];bar.querySelectorAll('[data-value]').forEach((e,i)=>{if(e.textContent!==values[i])e.textContent=values[i];});bar.querySelector('[data-cost]').title=l.damaged?'일부 소비 기록 손상: 정상 기록만 표시':failedRooms.has(id)?'저장 실패: 기록이 누락될 수 있음':legacy!==null?'기존 모바일 유틸 기록의 최초 스냅샷 + 새 확프 관측 소비량(과거 중복 가능). 전체 과거 소비량은 아님.':'새 확프에서 관측한 생성 완료 소비량만 표시. 전체 과거 소비량은 아님.';}
 async function get(path,signal){const token=cookie('access_token');if(!token)throw Error('로그인 정보 없음');const headers={authorization:'Bearer '+token,platform:'web','wrtn-locale':'ko-KR'};const wid=cookie('__w_id');if(wid)headers['x-wrtn-id']=wid;const res=await W.fetch('https://crack-api.wrtn.ai'+path,{headers,signal,credentials:'include'});if(!res.ok)throw Error('HTTP '+res.status);return (await res.json()).data;}
-async function refresh(){if(!id||D.hidden)return;if(busy){pending=true;return;}busy=true;const r=id,c=new AbortController();controller=c;const timeout=setTimeout(()=>c.abort(),30000);try{const tasks=[];if(Date.now()-lastBalance>3000)tasks.push(get('/crack-cash/crackers',c.signal).then(d=>{if(id===r&&typeof d?.quantity==='number'){balance=d.quantity;lastBalance=Date.now();}}).catch(()=>{if(id===r)balance=null;}));tasks.push((async()=>{let cursor='',n=0;const seen=new Set(), messages=[];for(let i=0;i<300;i++){const d=await get('/crack-gen/v3/chats/'+encodeURIComponent(r)+'/messages?limit=500'+(cursor?'&cursor='+encodeURIComponent(cursor):''),c.signal);if(!Array.isArray(d?.messages))throw Error('메시지 형식');for(const m of d.messages){if(!m._id||seen.has(m._id))continue;seen.add(m._id);messages.push(m);if(m.role==='user')n++;}if(!d.hasNext){if(id===r){turns=n;const prior=observedIds.get(r);if(prior)for(const m of messages){if(!prior.has(m._id)){if(recordCost(r,m)){if(activeBinding?.room===r)noteReceived(activeBinding,m);}else if(m.role==='assistant')noteAssistant(r,m._id);}}observedIds.delete(r);observedIds.set(r,seen);while(observedIds.size>8)observedIds.delete(observedIds.keys().next().value);}return;}if(!d.nextCursor||d.nextCursor===cursor)throw Error('페이지 누락');cursor=d.nextCursor;}throw Error('페이지 한도');})().catch(()=>{if(id===r)turns=null;}));await Promise.all(tasks);}finally{clearTimeout(timeout);busy=false;paint();if(pending){pending=false;queueRefresh(500);}}}
-function queueRefresh(ms=1200){clearTimeout(refreshTimer);refreshTimer=setTimeout(refresh,ms);}
+async function refresh(){if(!id||D.hidden)return;if(busy){pending=true;return;}busy=true;const r=id,c=new AbortController();controller=c;const timeout=setTimeout(()=>c.abort(),30000);try{const tasks=[];if(Date.now()-lastBalance>3000)tasks.push(get('/crack-cash/crackers',c.signal).then(d=>{if(id===r&&room()===r&&typeof d?.quantity==='number'){balance=d.quantity;lastBalance=Date.now();}}).catch(()=>{if(id===r)balance=null;}));tasks.push((async()=>{let cursor='',n=0;const seen=new Set(), messages=[];for(let i=0;i<300;i++){const d=await get('/crack-gen/v3/chats/'+encodeURIComponent(r)+'/messages?limit=500'+(cursor?'&cursor='+encodeURIComponent(cursor):''),c.signal);if(!Array.isArray(d?.messages))throw Error('메시지 형식');for(const m of d.messages){if(!m._id||seen.has(m._id))continue;seen.add(m._id);messages.push(m);if(m.role==='user')n++;}if(!d.hasNext){if(id===r&&room()===r){turns=n;const prior=observedIds.get(r);if(prior)for(const m of messages){if(!prior.has(m._id)||missingFor(r).has(m._id)){if(m.chatId===r&&missingFor(r).has(m._id)&&recordCost(r,m)){if(activeBinding?.room===r)noteReceived(activeBinding,m);}else if(m.role==='assistant'){noteAssistant(r,m._id);}}}observedIds.delete(r);observedIds.set(r,seen);while(observedIds.size>8)observedIds.delete(observedIds.keys().next().value);}return;}if(!d.nextCursor||d.nextCursor===cursor)throw Error('페이지 누락');cursor=d.nextCursor;}throw Error('페이지 한도');})().catch(()=>{if(id===r&&room()===r)turns=null;}));await Promise.all(tasks);}finally{clearTimeout(timeout);busy=false;paint();if(pending){pending=false;queueRefresh(500);}}}
+function queueRefresh(ms=1200){if(refreshTimer&&ms>0)return;clearTimeout(refreshTimer);refreshTimer=setTimeout(()=>{refreshTimer=0;refresh();},ms);}
 const subscriptions=new WeakMap();
 let activeBinding=null;
+const missingRooms=new Map();
+function missingFor(r){if(!missingRooms.has(r))missingRooms.set(r,new Map());return missingRooms.get(r);}
+function clearMissing(r,k){missingFor(r).delete(k);}
+
 function detachSession(){if(activeBinding)activeBinding.active=false;activeBinding=null;session=null;}
 function validCost(r,d){
- if(!d||d.role!=='assistant'||typeof d._id!=='string'||!d._id.trim()||(d.chatId!=null&&d.chatId!==r))return null;
+ if(!d||d.role!=='assistant'||(d.status!=null&&d.status!=='end')||typeof d._id!=='string'||!d._id.trim()||(d.chatId!=null&&d.chatId!==r))return null;
  const raw=d.cashUsage?.total;
  if(typeof raw!=='number'&&(typeof raw!=='string'||!/^\d+(?:\.\d+)?$/.test(raw.trim())))return null;
- const amount=Number(raw);return Number.isFinite(amount)&&amount>=0?amount:null;
+ const amount=Number(raw);return Number.isSafeInteger(amount)&&amount>=0?amount:null;
 }
-function recordCost(r,d){const amount=validCost(r,d);if(amount===null)return false;let q=pendingCosts.get(r);if(q?.get(d._id)===amount)return true;try{if(!q?.has(d._id)&&storedCost(r,d._id)===amount)return true;}catch{}if(!q){q=new Map();pendingCosts.set(r,q);}q.set(d._id,amount);journal(r,q);flushCosts(r);return true;}
+// A message ID is not necessarily a billing ID. Never overwrite a recorded charge.
+function chargeKey(d){return null;}
+function parseCharge(k){try{const a=JSON.parse(k);return Array.isArray(a)&&a.length===3&&a[0]==='charge'?a:null;}catch{return null;}}
+function recordCost(r,d){
+ const amount=validCost(r,d);if(amount===null)return false;
+ let q=pendingCosts.get(r);const key=chargeKey(d), tx=key?parseCharge(key)[2]:null;
+ let records;try{invalidateLedger(r);records=ledger(r).events;}catch{failedRooms.add(r);return false;}
+ const entries=new Map(Object.entries(records));if(q)for(const [k,v] of q)entries.set(k,v);
+ // Transaction identity is independent of message identity, within the room.
+ if(tx){const matches=[...entries].filter(([k])=>parseCharge(k)?.[2]===tx);if(matches.length){if(matches.some(([,v])=>v!==amount)){diagnostic.chargeAmbiguous++;failedRooms.add(r);return false;}return true;}}
+ const related=[...entries.keys()].filter(k=>parseCharge(k)?.[1]===d._id);
+ const existing=entries.get(d._id);
+ // An older unlabelled charge cannot be distinguished from a replay with a new ID.
+ if(existing!==undefined){if(key||existing!==amount){diagnostic.chargeAmbiguous++;failedRooms.add(r);return false;}if(q?.has(d._id))flushCosts(r);return true;}
+ if(!key&&related.length){if(!related.some(k=>entries.get(k)===amount))diagnostic.chargeAmbiguous++;return related.some(k=>entries.get(k)===amount);}
+ const k=key||d._id;
+ if(!q){q=new Map();pendingCosts.set(r,q);}q.set(k,amount);journal(r,q);flushCosts(r);return true;
+}
+consumeSocket=d=>{try{if(recordCost(d.chatId,d)){clearMissing(d.chatId,d._id);if(activeBinding?.room===d.chatId)noteReceived(activeBinding,d);}lastBalance=0;if(room()===d.chatId)queueRefresh();}catch{diagnostic.errors++;}};
 function noteAssistant(r,key){
- const b=activeBinding;if(!b||b.room!==r||typeof key!=='string')return;
- if(b.seen.has(key))return;
- if(!b.missing.has(key))b.missing.set(key,Date.now());
- while(b.missing.size>128)b.missing.delete(b.missing.keys().next().value);
+ const b=activeBinding;if(typeof key!=='string')return;const missing=missingFor(r);
+ if(b?.room===r&&b.seen.has(key))return;
+ try{if(pendingCosts.get(r)?.has(key)||storedCost(r,key)!==undefined||Object.keys(ledger(r).events).some(k=>{try{const a=JSON.parse(k);return Array.isArray(a)&&a[0]==='charge'&&a[1]===key;}catch{return false;}}))return;}catch{return;}
+ if(!missing.has(key))missing.set(key,Date.now());
+ while(missing.size>128)missing.delete(missing.keys().next().value);
 }
 function noteReceived(b,d){
  if(validCost(b.room,d)===null)return;
  b.received=true;b.seen.add(d._id);b.missing.delete(d._id);
  while(b.seen.size>256)b.seen.delete(b.seen.values().next().value);
 }
-function shouldRetry(b,now){
- return b.attempts<3&&now-b.lastAttempt>=120000&&(!b.received||[...b.missing.values()].some(t=>now-t>=30000));
+const diagnostic={attempts:0,errors:0,events:0,ambiguous:0,missingCost:0,chargeAmbiguous:0};
+function shouldRetry(b,now){return !b.connected&&now-b.lastAttempt>=Math.min(120000,1000*2**Math.min(b.retryCount||0,7));}
+function repairBinding(binding,now,changed=false){
+ if(!binding.connected)return false;
+ if(!changed&&binding.lastRepair&&now-binding.lastRepair<120000)return false;
+ if(typeof binding.off==='function'){
+  try{binding.off();binding.off=null;}catch{diagnostic.errors++;return false;}
+ }else{if(!changed||binding.methods?.has(binding.source.onCharacterMessageGenerated))return false;}
+ binding.lastRepair=now;binding.connected=false;binding.lastAttempt=0;binding.retryCount=0;return true;
 }
 function subscribeCost(binding){
- binding.attempts++;binding.lastAttempt=Date.now();
- try{binding.source.onCharacterMessageGenerated(e=>{try{
+ if(binding.connected)return;
+ binding.attempts++;binding.retryCount=(binding.retryCount||0)+1;binding.lastAttempt=Date.now();diagnostic.attempts++;
+ const generation=binding.attempts;
+ try{const off=binding.source.onCharacterMessageGenerated(e=>{try{
   const d=e?.data??e;
-  
+  if(generation!==binding.attempts&&!d?.chatId)return;
+  diagnostic.events++;
   const explicit=typeof d?.chatId==='string'&&d.chatId.trim();
-  if(!binding.active||activeBinding!==binding){if(explicit&&d.chatId===binding.room&&validCost(binding.room,d)!==null)recordCost(d.chatId,d);return;}
-  const r=explicit?d.chatId:(binding.room===room()&&binding.room===id&&!binding.reused?binding.room:null);
-  if(r&&r===binding.room&&recordCost(r,d))noteReceived(binding,d);
+  if(explicit){if(recordCost(d.chatId,d)){clearMissing(d.chatId,d._id);if(d.chatId===binding.room)noteReceived(binding,d);}}
+  else diagnostic.missingCost++;
   lastBalance=0;queueRefresh();
- }catch{}});}catch{}
+ }catch{diagnostic.errors++;}});(binding.methods??=new WeakSet()).add(binding.source.onCharacterMessageGenerated);binding.off=typeof off==='function'?off:null;binding.connected=true;binding.retryCount=0;}catch{diagnostic.errors++;}
 }
 function currentFiber(f){let root=f;while(root?.return)root=root.return;return root?.stateNode?.current===root?.alternate&&f?.alternate?f.alternate:f;}
 let lastHook=0;
-function hook(){if(Date.now()-lastHook<1000)return;lastHook=Date.now();
+function hook(){if(D.hidden||Date.now()-lastHook<1000)return;lastHook=Date.now();
  const main=D.querySelector('main');if(!main||!id)return;
  const groups=main.querySelectorAll('[data-message-group-id]');
  const nodes=[groups[0],groups[groups.length-1],editor,editor?.parentElement,main,...main.querySelectorAll('form,textarea,[contenteditable=true]')].filter(Boolean);
@@ -113,30 +172,39 @@ function hook(){if(Date.now()-lastHook<1000)return;lastHook=Date.now();
  if(!found)return;
  let binding=subscriptions.get(found);
  if(binding){
-  if(activeBinding!==binding){detachSession();binding.active=true;if(binding.room!==id){binding.reused=true;binding.received=false;binding.seen.clear();binding.missing.clear();}binding.room=id;activeBinding=binding;session=found;}
-  // Bounded recovery: never call an undocumented unsubscribe or retry indefinitely.
+  if(activeBinding!==binding){detachSession();binding.active=true;if(binding.room!==id){binding.reused=true;binding.received=false;binding.seen.clear();binding.missing=missingFor(id);}binding.room=id;activeBinding=binding;session=found;}
+  // Retry failed registration with capped backoff; do not duplicate successful registration.
+  if(binding.method!==found.onCharacterMessageGenerated){if(!binding.connected||repairBinding(binding,Date.now(),true))binding.method=found.onCharacterMessageGenerated;}
+  const overdue=[...binding.missing.values()].some(t=>Date.now()-t>=15000);
+  if(overdue)repairBinding(binding,Date.now());
   if(shouldRetry(binding,Date.now())){subscribeCost(binding);}
+  
   return;
  }
  detachSession();
- binding={source:found,room:id,active:true,reused:false,received:false,attempts:0,lastAttempt:0,seen:new Set(),missing:new Map()};
+ binding={connected:false,method:found.onCharacterMessageGenerated,source:found,room:id,active:true,reused:false,received:false,attempts:0,lastAttempt:0,seen:new Set(),missing:missingFor(id)};
  subscriptions.set(found,binding);activeBinding=binding;session=found;
  subscribeCost(binding);
  for(const name of ['onUserMessageCreated','onGenerationError']){try{if(typeof found[name]==='function')found[name](()=>{if(binding.active){lastBalance=0;queueRefresh();}});}catch{}}
  activeBinding=binding;session=found;
 }
 
+let lastWake=0,hiddenAt=0;
+function retryOnActivity(){if(activeBinding&&!activeBinding.connected&&Date.now()-activeBinding.lastAttempt>=1000)activeBinding.lastAttempt=0;}
+function wake(){if(D.hidden){if(!hiddenAt)hiddenAt=Date.now();return;}if(!room())return;const now=Date.now();if(now-lastWake<750)return;lastWake=now;if(hiddenAt&&now-hiddenAt>=60000&&activeBinding){repairBinding(activeBinding,now);}hiddenAt=0;retryOnActivity();lastHook=0;ledgerCache.clear();lastBalance=0;try{scan();}catch{}queueRefresh(300);}
+let lastInputCheck=0;
+function beforeInteraction(e){if(D.hidden||!room()||!editor)return;const target=e.target;if(!target?.closest||!shell?.contains(target))return;if(e.type==='keydown'&&(e.key!=='Enter'||e.isComposing))return;if(Date.now()-lastInputCheck<1000)return;lastInputCheck=Date.now();retryOnActivity();lastHook=0;try{scan();}catch{}}
 function restoreModel(){if(model){model.removeAttribute('data-csm-native');model=null;}modelSignature='';}
 function modelSync(){const candidates=[...D.querySelectorAll('main button[aria-haspopup="dialog"],main button[aria-haspopup="menu"]')];const b=candidates.find(x=>x.getClientRects().length&&!x.closest('[data-message-group-id], [role="dialog"],#csm-bar')&&x.querySelector('img[src*="/model-icon/"],img[srcset*="/model-icon/"]'));const proxy=bar.querySelector('#csm-model');if(!b){restoreModel();proxy.hidden=true;return;}if(model!==b){restoreModel();model=b;}const img=b.querySelector('img[src*="/model-icon/"],img[srcset*="/model-icon/"]');const score=[...b.querySelectorAll('span,div,p')].filter(x=>!x.children.length&&/^\d{1,3}$/.test(x.textContent.trim())).pop();const sig=img.getAttribute('src')+'|'+img.getAttribute('srcset')+'|'+(score?.textContent||'')+'|'+(score?getComputedStyle(score).color:'');if(sig!==modelSignature){modelSignature=sig;proxy.replaceChildren();const copy=img.cloneNode(false);copy.removeAttribute('class');copy.removeAttribute('style');proxy.append(copy);if(score){const s=D.createElement('span');s.textContent=score.textContent.trim();s.style.color=getComputedStyle(score).color;s.style.fontWeight='600';proxy.append(s);}}proxy.hidden=false;if(!b.hasAttribute('data-csm-native'))b.setAttribute('data-csm-native','');}
 let lastOwnHeight=null;function resize(){if(!editor||editor.tagName!=='TEXTAREA')return;if(lastOwnHeight!==null&&editor.style.height!==lastOwnHeight)return;editor.style.height='auto';editor.style.height=Math.min(Math.max(editor.scrollHeight,90),Math.min(innerHeight*.4,300))+'px';lastOwnHeight=editor.style.height;}
 let originalHeight='';function cleanup(){restoreModel();if(editor){editor.removeEventListener('input',resize);editor.removeAttribute('data-csm-editor');if(editor.tagName==='TEXTAREA'&&editor.style.height===lastOwnHeight)editor.style.height=originalHeight;lastOwnHeight=null;}bar?.remove();bar=null;editor=null;shell=null;}
 function scan(){const r=room();if(r!==id){controller?.abort();lastHook=0;detachSession();cleanup();id=r;turns=null;balance=null;lastBalance=0;if(r){recover(r);queueRefresh(300);}}if(!id)return;try{hook();}catch(e){console.warn('[Pocket HUD] event',e);}const e=[...D.querySelectorAll('main .__chat_input_textarea,main textarea[placeholder*="메시지"],main [contenteditable="true"].ProseMirror,main [contenteditable="true"].tiptap')].filter(x=>!x.closest('[role="dialog"],[data-message-group-id]')&&x.getClientRects().length).pop();if(!e){if(editor&&!editor.isConnected)cleanup();return;}const s=e.closest('form')||e.closest('div.flex.flex-col.rounded-lg.border,div.rounded-lg.border.bg-background')||e.parentElement;if(e!==editor||s!==shell||!bar?.isConnected){cleanup();editor=e;shell=s;originalHeight=e.style.height;e.setAttribute('data-csm-editor','');e.addEventListener('input',resize);resize();bar=D.createElement('div');bar.id='csm-bar';bar.innerHTML=`<button type="button" id="csm-model" aria-label="채팅 모델 선택" hidden></button><span class="csm-part">${icon('clock')}<span data-value></span></span><span class="csm-sep">|</span><span class="csm-part" data-cost>${icon('cookie')}<span data-value></span></span><span class="csm-sep">|</span><span class="csm-part">${icon('cookie')}<span data-value></span></span>`;shell.prepend(bar);bar.querySelector('#csm-model').addEventListener('click',()=>model?.click());bar.addEventListener('click',ev=>{if(!ev.target.closest('button')){lastBalance=0;queueRefresh(0);}});paint();}try{modelSync();}catch{restoreModel();const proxy=bar?.querySelector('#csm-model');if(proxy)proxy.hidden=true;}const groups=D.querySelectorAll("main [data-message-group-id]");const sig=id+":"+groups.length+":"+(groups[groups.length-1]?.getAttribute("data-message-group-id")||"");if(sig!==lastGroupSignature){lastGroupSignature=sig;lastBalance=0;queueRefresh();}}
 let lastGroupSignature=null;const observedIds=new Map();
-function schedule(){if(timer)return;timer=setTimeout(()=>{timer=0;try{scan();}catch(e){console.warn('[Pocket HUD]',e);}},180);}
+function schedule(){if(D.hidden||timer)return;timer=setTimeout(()=>{timer=0;try{scan();}catch(e){console.warn('[Pocket HUD]',e);}},180);}
 const observer=new MutationObserver(records=>{if(records.some(m=>!m.target.closest?.('#csm-bar')&&!m.target.closest?.('[data-message-group-id] .wrtn-markdown')))schedule();});observer.observe(D.documentElement,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['src','srcset']});
-setInterval(()=>{if(!D.hidden)schedule();},1500);setInterval(()=>{if(!D.hidden&&id&&!busy){invalidateLedger(id);queueRefresh(0);}for(const r of pendingCosts.keys())flushCosts(r);},60000);D.addEventListener('visibilitychange',()=>{if(!D.hidden){ledgerCache.clear();lastHook=0;schedule();lastBalance=0;queueRefresh();}});W.addEventListener('popstate',schedule);W.addEventListener('storage',e=>{if(e.key===null){ledgerCache.clear();paint();return;}for(const r of ledgerCache.keys())if(e.key===prefix+r||e.key.startsWith(eventRoom(r)))invalidateLedger(r);if(id&&(e.key===prefix+id||e.key.startsWith(eventRoom(id))))paint();});try{const keys=Array.from({length:sessionStorage.length},(_,i)=>sessionStorage.key(i));for(const k of keys)if(k?.startsWith(journalPrefix))recover(k.slice(journalPrefix.length));}catch{}schedule();
-// Independent update notification; never sends chat or account data.
-const hudVersion='0.1.16';
+setInterval(()=>{if(!D.hidden)schedule();},1500);setInterval(()=>{if(!D.hidden&&id&&!busy){invalidateLedger(id);queueRefresh(0);}for(const r of pendingCosts.keys())flushCosts(r);},60000);D.addEventListener('visibilitychange',wake);for(const event of ['pageshow','focus','online'])W.addEventListener(event,wake);for(const event of ['pointerdown','keydown','submit'])D.addEventListener(event,beforeInteraction,true);W.addEventListener('popstate',schedule);W.addEventListener('storage',e=>{if(e.key===null){ledgerCache.clear();paint();return;}for(const r of ledgerCache.keys())if(e.key===prefix+r||e.key.startsWith(eventRoom(r)))invalidateLedger(r);if(id&&(e.key===prefix+id||e.key.startsWith(eventRoom(id))))paint();});try{const keys=Array.from({length:sessionStorage.length},(_,i)=>sessionStorage.key(i));for(const k of keys)if(k?.startsWith(journalPrefix))recover(k.slice(journalPrefix.length));}catch{}for(const d of earlyCosts.splice(0))consumeSocket(d);schedule();
+
+const hudVersion='0.1.29';
 const hudRaw='https://raw.githubusercontent.com/qwerty1816/pocket-hud/main/';
 const hudInstall=hudRaw+'pocket-hud.user.js';
 let hudChecking=false,hudLast=0,hudLatest=null,hudPopup=null,hudDismissed='';
@@ -152,4 +220,7 @@ const dismiss=skip=>{hudSave({version:v,skip,until:Date.now()+86400000});hudClos
 function hudParse(source){const header=source.match(/^\s*\/\/\s*==UserScript==\s*\r?\n([\s\S]*?)^\/\/\s*==\/UserScript==/m)?.[1];if(!header)throw Error('metadata');const version=header.match(/^\/\/\s*@version\s+([^\r\n]+)$/m)?.[1]?.trim();const notes=[...header.matchAll(/^\/\/\s*@changelog\s+([^\r\n]+)$/gm)].map(m=>m[1].trim());return {version,notes:notes.length?notes:['새 버전이 출시되었습니다.']};}
 async function hudCheck(){if(!room()||D.hidden){hudClose();return;}hudShow();if(hudChecking||Date.now()-hudLast<300000)return;hudChecking=true;hudLast=Date.now();try{const url=hudInstall+'?t='+Date.now();let data;if(typeof GM_xmlhttpRequest==='function'){data=await new Promise((resolve,reject)=>GM_xmlhttpRequest({method:'GET',url,anonymous:true,timeout:10000,onload:r=>{try{if(r.status!==200)throw Error('HTTP');resolve(hudParse(r.responseText));}catch(e){reject(e);}},onerror:reject,ontimeout:reject}));}else{const c=new AbortController(),t=setTimeout(()=>c.abort(),10000);try{const r=await fetch(url,{credentials:'omit',cache:'no-store',signal:c.signal,referrerPolicy:'no-referrer'});if(!r.ok)throw Error('HTTP');data=hudParse(await r.text());}finally{clearTimeout(t);}}if(typeof data.version!=='string'||!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(data.version))return;hudLatest=hudNewer(data.version,hudVersion)?{version:data.version,notes:Array.isArray(data.notes)?data.notes.map(String).join('\n').slice(0,3000):String(data.notes||'').slice(0,3000)}:null;hudShow();}catch{}finally{hudChecking=false;}}
 setInterval(hudCheck,5000);D.addEventListener('visibilitychange',hudCheck);hudCheck();
+
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start,{once:true});else start();
 })();
